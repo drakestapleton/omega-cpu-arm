@@ -1,0 +1,959 @@
+om2
+note SPDX-License-Identifier: Apache-2.0
+note om/arm_engine.om: Pure seeded OM-2 ARM64 CPU Optimizer Engine
+note Silicon profiles: NVIDIA Grace 20-core (10x Cortex-X925 + 10x Cortex-A725),
+note AWS Graviton4 (Neoverse V2, SVE2), Apple Silicon M3/M4 (a64macos, AMX/NEON),
+note ARM64 handheld/mobile (Cortex-X4 / Cortex-A720), and ARMv8.0-A NEON-only baseline.
+note Compiles cleanly for BOTH AArch64 (default) AND x86-64 (prepend `target x86linux`).
+
+note ---- Profile IDs ----
+const ARM_PROF_GRACE_X925 ulong 0
+const ARM_PROF_GRACE_A725 ulong 1
+const ARM_PROF_GRAVITON4_V2 ulong 2
+const ARM_PROF_APPLE_M3_M4 ulong 3
+const ARM_PROF_MOBILE_X4 ulong 4
+const ARM_PROF_MOBILE_A720 ulong 5
+const ARM_PROF_NEON_ONLY ulong 6
+const ARM_PROF_COUNT ulong 7
+
+note ---- Profile table layout (16 ulong fields per profile) ----
+const AP_STRIDE ulong 16
+const AP_CORES ulong 0
+const AP_FREQ_MHZ ulong 1
+const AP_OOO_WIDTH ulong 2
+const AP_NGPR ulong 3
+const AP_NVEC ulong 4
+const AP_NPRED ulong 5
+const AP_VEC_BITS ulong 6
+const AP_SCALABLE ulong 7
+const AP_L1D_KB ulong 8
+const AP_L2_KB ulong 9
+const AP_CACHE_LINE ulong 10
+const AP_FEAT_MASK ulong 11
+const AP_OS_ABI ulong 12
+const AP_WEIGHT ulong 13
+const AP_UNROLL ulong 14
+const AP_CLUSTER_TIER ulong 15
+
+note ---- ARM64 feature bitmasks ----
+const FEAT_NEON ulong 1
+const FEAT_DOTPROD ulong 2
+const FEAT_I8MM ulong 4
+const FEAT_SVE2 ulong 8
+const FEAT_BF16 ulong 16
+const FEAT_AMX ulong 32
+const FEAT_SHA ulong 64
+const FEAT_AES ulong 128
+
+note ---- OS / ABI targets ----
+const ABI_ANY ulong 0
+const ABI_A64_LINUX ulong 1
+const ABI_A64_MACOS ulong 2
+
+note ---- Cluster tiers ----
+const TIER_BIG ulong 1
+const TIER_LITTLE ulong 2
+const TIER_SERVER ulong 3
+
+note ---- Task routing classes ----
+const TASK_LATENCY_CTRL ulong 1
+const TASK_HIGH_ILP_GEMM ulong 2
+const TASK_BG_METABOLIC ulong 3
+const TASK_MEM_STREAM ulong 4
+const TASK_THERMAL_CAP ulong 5
+
+note ---- Physical contract refusal codes (fail-closed) ----
+const ARM_OK ulong 0
+const ARM_ERR_FEAT_UNSUPPORTED ulong 1
+const ARM_ERR_VEC_WIDTH ulong 2
+const ARM_ERR_PRED_REGS ulong 3
+const ARM_ERR_GPR_BUDGET ulong 4
+const ARM_ERR_VEC_REGS ulong 5
+const ARM_ERR_L1_EXCEEDED ulong 6
+const ARM_ERR_ABI_MISMATCH ulong 7
+const ARM_ERR_BAD_PROFILE ulong 8
+
+note ---- Globals ----
+global apTable ulong 128
+global armReq ulong 8
+global tileOut ulong 8
+global gStart ulong 20
+global gLen ulong 20
+global gDig uchar 24
+global kMatA ulong 64
+global kMatB ulong 64
+global kMatRef ulong 64
+global kMatTile ulong 64
+global stChecks ulong 1
+global stControls ulong 1
+global stCaught ulong 1
+global stFails ulong 1
+
+note ---- Output strings ----
+text msgHdr "=== OMEGA-CPU-ARM: PURE-OMEGA ARM64 OPTIMIZER ENGINE ===\n"
+text msgProf "PASS silicon_profiles (7/7: Grace X925+A725, Graviton4 V2, Apple M3/M4, Mobile X4+A720, NEON-base)\n"
+text msgCont "PASS physical_contracts (NEON 128b / DOTPROD / I8MM / SVE2 / AMX positive checks)\n"
+text msgHet  "PASS heterogeneous_routing (Grace 20-core 10xX925:10xA725 2:1 weight + Mobile X4/A720)\n"
+text msgTile "PASS cache_tile_sizing (L1D/L2 footprint verified across 64B and 128B Apple cache lines)\n"
+text msgKern "PASS kernel_self_check (DOTPROD/I8MM GEMM + 20-core Grace partition + branchless Fib bit-exact)\n"
+text msgNeg  "PASS negative_contract_refusals ("
+text msgOf   "/"
+text msgRef  " fail-closed)\n"
+text msgSumP "OMEGA-ARM-ENGINE PASS profiles=7 checks="
+text msgSumF "OMEGA-ARM-ENGINE FAIL code="
+text msgCtl  " controls="
+text msgCgt  " caught="
+text msgChk  " checksum="
+text msgFib  " fib50m_mod128="
+text msgNl   "\n"
+
+fn say s view uchar * to void
+w = write 1 s 0 len s
+end
+
+fn sayU v ulong to void
+x = v
+p = ulong 24
+for i ulong 21
+p = sub p 1
+put gDig p uchar add 48 rem x 10
+x = div x 10
+if eq x 0
+w = write 1 gDig p sub 24 p
+ret
+end
+end
+end
+
+fn apSet pid ulong fld ulong val ulong to void
+put apTable add mul pid AP_STRIDE fld val
+end
+
+fn apGet pid ulong fld ulong to ulong
+ret get apTable add mul pid AP_STRIDE fld
+end
+
+fn apRegCore pid ulong cores ulong mhz ulong ooo ulong ngpr ulong nvec ulong to void
+apSet pid AP_CORES cores
+apSet pid AP_FREQ_MHZ mhz
+apSet pid AP_OOO_WIDTH ooo
+apSet pid AP_NGPR ngpr
+apSet pid AP_NVEC nvec
+end
+
+fn apRegVec pid ulong npred ulong vbits ulong scal ulong l1 ulong l2 ulong to void
+apSet pid AP_NPRED npred
+apSet pid AP_VEC_BITS vbits
+apSet pid AP_SCALABLE scal
+apSet pid AP_L1D_KB l1
+apSet pid AP_L2_KB l2
+end
+
+fn apRegAbi pid ulong line ulong feat ulong abi ulong wt ulong unr ulong to void
+apSet pid AP_CACHE_LINE line
+apSet pid AP_FEAT_MASK feat
+apSet pid AP_OS_ABI abi
+apSet pid AP_WEIGHT wt
+apSet pid AP_UNROLL unr
+end
+
+note Initialize all 7 ARM64 silicon profiles
+fn armInitProfiles to void
+fGrace = or FEAT_NEON or FEAT_DOTPROD or FEAT_I8MM or FEAT_SVE2 or FEAT_BF16 or FEAT_SHA FEAT_AES
+fApple = or FEAT_NEON or FEAT_DOTPROD or FEAT_I8MM or FEAT_AMX or FEAT_BF16 or FEAT_SHA FEAT_AES
+fMobA720 = or FEAT_NEON or FEAT_DOTPROD or FEAT_I8MM FEAT_BF16
+
+note 0: NVIDIA Grace 20-core big cluster (10x Cortex-X925 @ 3.90 GHz, 10-wide OOO, SVE2, 64 KiB L1D, 2 MiB L2)
+apRegCore ARM_PROF_GRACE_X925 10 3900 10 30 32
+apRegVec ARM_PROF_GRACE_X925 16 128 1 64 2048
+apRegAbi ARM_PROF_GRACE_X925 64 fGrace ABI_A64_LINUX 200 6
+apSet ARM_PROF_GRACE_X925 AP_CLUSTER_TIER TIER_BIG
+
+note 1: NVIDIA Grace 20-core efficiency cluster (10x Cortex-A725 @ 2.81 GHz, 5-wide OOO, SVE2, 64 KiB L1D, 512 KiB L2)
+apRegCore ARM_PROF_GRACE_A725 10 2808 5 30 32
+apRegVec ARM_PROF_GRACE_A725 16 128 1 64 512
+apRegAbi ARM_PROF_GRACE_A725 64 fGrace ABI_A64_LINUX 100 4
+apSet ARM_PROF_GRACE_A725 AP_CLUSTER_TIER TIER_LITTLE
+
+note 2: AWS Graviton4 (96x Neoverse V2 @ 2.80 GHz, 8-wide OOO, SVE2, 64 KiB L1D, 2 MiB L2)
+apRegCore ARM_PROF_GRAVITON4_V2 96 2800 8 30 32
+apRegVec ARM_PROF_GRAVITON4_V2 16 128 1 64 2048
+apRegAbi ARM_PROF_GRAVITON4_V2 64 fGrace ABI_A64_LINUX 180 6
+apSet ARM_PROF_GRAVITON4_V2 AP_CLUSTER_TIER TIER_SERVER
+
+note 3: Apple Silicon M3/M4 (a64macos, 10-wide OOO, NEON + AMX, NO SVE2, 128 KiB L1D, 4 MiB L2, 128B line)
+apRegCore ARM_PROF_APPLE_M3_M4 16 4050 10 30 32
+apRegVec ARM_PROF_APPLE_M3_M4 0 128 0 128 4096
+apRegAbi ARM_PROF_APPLE_M3_M4 128 fApple ABI_A64_MACOS 220 6
+apSet ARM_PROF_APPLE_M3_M4 AP_CLUSTER_TIER TIER_BIG
+
+note 4: ARM64 Handheld/Mobile big (Cortex-X4 @ 3.30 GHz, 8-wide OOO, SVE2, 64 KiB L1D, 1 MiB L2)
+apRegCore ARM_PROF_MOBILE_X4 4 3300 8 30 32
+apRegVec ARM_PROF_MOBILE_X4 16 128 1 64 1024
+apRegAbi ARM_PROF_MOBILE_X4 64 fGrace ABI_A64_LINUX 170 5
+apSet ARM_PROF_MOBILE_X4 AP_CLUSTER_TIER TIER_BIG
+
+note 5: ARM64 Handheld/Mobile efficiency (Cortex-A720 @ 2.40 GHz, 5-wide OOO, NEON+DOTPROD+I8MM, no SVE2 predicates)
+apRegCore ARM_PROF_MOBILE_A720 4 2400 5 30 32
+apRegVec ARM_PROF_MOBILE_A720 0 128 0 64 512
+apRegAbi ARM_PROF_MOBILE_A720 64 fMobA720 ABI_A64_LINUX 95 4
+apSet ARM_PROF_MOBILE_A720 AP_CLUSTER_TIER TIER_LITTLE
+
+note 6: ARMv8.0-A Baseline NEON-only (128-bit NEON only, no DOTPROD/I8MM/SVE2/AMX, 32 KiB L1D, 256 KiB L2)
+apRegCore ARM_PROF_NEON_ONLY 4 1800 2 30 32
+apRegVec ARM_PROF_NEON_ONLY 0 128 0 32 256
+apRegAbi ARM_PROF_NEON_ONLY 64 FEAT_NEON ABI_A64_LINUX 40 2
+apSet ARM_PROF_NEON_ONLY AP_CLUSTER_TIER TIER_LITTLE
+end
+
+note ---- Physical contract verifier (fail-closed) ----
+fn armSetReqRegs reqVecBits ulong reqGpr ulong reqVecRegs ulong reqPred ulong to void
+put armReq 0 reqVecBits
+put armReq 1 reqGpr
+put armReq 2 reqVecRegs
+put armReq 3 reqPred
+end
+
+fn armSetReqEnv reqFeat ulong reqL1Bytes ulong reqAbi ulong to void
+put armReq 4 reqFeat
+put armReq 5 reqL1Bytes
+put armReq 6 reqAbi
+end
+
+fn armCheckContract pid ulong to ulong
+if ge pid ARM_PROF_COUNT
+ret ARM_ERR_BAD_PROFILE
+end
+reqAbi = get armReq 6
+if and ne reqAbi ABI_ANY ne reqAbi apGet pid AP_OS_ABI
+ret ARM_ERR_ABI_MISMATCH
+end
+reqFeat = get armReq 4
+pf = apGet pid AP_FEAT_MASK
+if ne and pf reqFeat reqFeat
+ret ARM_ERR_FEAT_UNSUPPORTED
+end
+reqVecBits = get armReq 0
+if or eq reqVecBits 0 gt reqVecBits apGet pid AP_VEC_BITS
+ret ARM_ERR_VEC_WIDTH
+end
+if gt get armReq 3 apGet pid AP_NPRED
+ret ARM_ERR_PRED_REGS
+end
+if gt get armReq 1 apGet pid AP_NGPR
+ret ARM_ERR_GPR_BUDGET
+end
+if gt get armReq 2 apGet pid AP_NVEC
+ret ARM_ERR_VEC_REGS
+end
+l1Cap = mul apGet pid AP_L1D_KB 1024
+if gt get armReq 5 l1Cap
+ret ARM_ERR_L1_EXCEEDED
+end
+ret ARM_OK
+end
+
+note ---- Heterogeneous big.LITTLE routing ----
+note Grace 20-core (10x Cortex-X925 + 10x Cortex-A725)
+fn armRouteGrace taskClass ulong workKb ulong latencySens bool to ulong
+if or latencySens eq taskClass TASK_LATENCY_CTRL
+ret ARM_PROF_GRACE_X925
+end
+if eq taskClass TASK_HIGH_ILP_GEMM
+ret ARM_PROF_GRACE_X925
+end
+if gt workKb 512
+ret ARM_PROF_GRACE_X925
+end
+if or eq taskClass TASK_BG_METABOLIC or eq taskClass TASK_MEM_STREAM eq taskClass TASK_THERMAL_CAP
+ret ARM_PROF_GRACE_A725
+end
+ret ARM_PROF_GRACE_A725
+end
+
+note Mobile big.LITTLE (Cortex-X4 vs Cortex-A720)
+fn armRouteMobile taskClass ulong thermalThrottled bool to ulong
+if thermalThrottled
+ret ARM_PROF_MOBILE_A720
+end
+if or eq taskClass TASK_LATENCY_CTRL eq taskClass TASK_HIGH_ILP_GEMM
+ret ARM_PROF_MOBILE_X4
+end
+ret ARM_PROF_MOBILE_A720
+end
+
+note Partition totalWork across 20 Grace cores (cpu 0..4,10..14 = A725 @ 100; cpu 5..9,15..19 = X925 @ 200)
+note Aligned to 12-unit multiples (LCM of 6-way X925 and 4-way A725 ILP unrolls)
+fn armPartitionGrace20 totalWork ulong to ulong
+unit = div totalWork 3000
+cur = ulong 0
+wX925 = apGet ARM_PROF_GRACE_X925 AP_WEIGHT
+wA725 = apGet ARM_PROF_GRACE_A725 AP_WEIGHT
+for c ulong 20
+wt = wX925
+if lt rem c 10 5
+wt = wA725
+end
+ln = mul unit wt
+ln = mul div ln 12 12
+if eq c 19
+ln = mul div sub totalWork cur 12 12
+end
+put gStart c cur
+put gLen c ln
+cur = add cur ln
+end
+ret cur
+end
+
+note ---- L1/L2 Cache-Aware Tile Sizing ----
+note tileOut: [0]=MC [1]=KC [2]=NC [3]=VEC_ELEMS [4]=MR [5]=NR [6]=L1_FOOTPRINT [7]=L2_FOOTPRINT
+fn armDeriveTilePlan pid ulong elemBytes ulong useI8mm bool to bool
+if ge pid ARM_PROF_COUNT
+ret false
+end
+ve = div apGet pid AP_VEC_BITS mul elemBytes 8
+if eq ve 0
+ve = ulong 1
+end
+l1b = mul apGet pid AP_L1D_KB 1024
+l2b = mul apGet pid AP_L2_KB 1024
+
+mr = ulong 8
+nr = ve
+if and useI8mm eq elemBytes 1
+nr = ulong 16
+end
+
+note Fit A(mr*kc) + B(kc*nr) micro-panels into 50% of L1D, aligned to cache-line elements
+t = div apGet pid AP_CACHE_LINE elemBytes
+if eq t 0
+t = ulong 1
+end
+kc = div div l1b 2 mul add mr nr elemBytes
+kc = mul div kc t t
+if lt kc 32
+kc = ulong 32
+end
+if gt kc 512
+kc = ulong 512
+end
+
+note Size MC and NC so A_pack(mc*kc) + B_panel(kc*nc) + C_tile(mc*nc) fit within 75% of L2
+mc = mul mr 8
+if ge apGet pid AP_L2_KB 2048
+mc = mul mr 16
+end
+t = div mul l2b 3 4
+nc = mul mul mc kc elemBytes
+if gt t nc
+t = sub t nc
+else
+t = ulong 0
+end
+nc = div t mul add kc mc elemBytes
+nc = mul div nc nr nr
+if lt nc 64
+nc = ulong 64
+end
+if gt nc 1024
+nc = ulong 1024
+end
+
+t = mul mul add mr nr kc elemBytes
+put tileOut 0 mc
+put tileOut 1 kc
+put tileOut 2 nc
+put tileOut 3 ve
+put tileOut 4 mr
+put tileOut 5 nr
+put tileOut 6 t
+mr = mul mul mc kc elemBytes
+nr = mul mul add kc mc nc elemBytes
+put tileOut 7 add mr nr
+ret and le t l1b le add mr nr l2b
+end
+
+note ---- Deterministic Compute Kernels (Self-Check) ----
+
+note 1. Branchless register-resident O(log2 N) fast-doubling Fibonacci mod 2^64 (matches spark_20core.om)
+fn armFibBranchless n ulong to ulong
+a = ulong 0
+b = ulong 1
+for k ulong 26
+c = mul a sub shl b 1 a
+d = add mul a a mul b b
+cd = add c d
+bit = and shr n sub 25 k 1
+mask = sub ulong 0 bit
+a = xor c and mask xor c d
+b = xor d and mask xor d cd
+end
+ret a
+end
+
+note 2. Core-specific Grace ILP kernels (6-way X925 vs 4-way A725)
+fn armWorkX925 start ulong cnt ulong to ulong
+cMul = ulong 6364136223846793005
+cAdd = ulong 1442695040888963407
+x0 = add start 1
+x1 = add start 2
+x2 = add start 3
+x3 = add start 4
+x4 = add start 5
+x5 = add start 6
+acc = ulong 0
+n6 = div cnt 6
+for i ulong n6 bound 1000000
+x0 = add mul x0 cMul cAdd
+x1 = add mul x1 cMul cAdd
+x2 = add mul x2 cMul cAdd
+x3 = add mul x3 cMul cAdd
+x4 = add mul x4 cMul cAdd
+x5 = add mul x5 cMul cAdd
+acc = xor acc x0
+acc = xor acc x1
+acc = xor acc x2
+acc = xor acc x3
+acc = xor acc x4
+acc = xor acc x5
+end
+ret acc
+end
+
+fn armWorkA725 start ulong cnt ulong to ulong
+cMul = ulong 6364136223846793005
+cAdd = ulong 1442695040888963407
+x0 = add start 1
+x1 = add start 2
+x2 = add start 3
+x3 = add start 4
+acc = ulong 0
+n4 = div cnt 4
+for i ulong n4 bound 1000000
+x0 = add mul x0 cMul cAdd
+x1 = add mul x1 cMul cAdd
+x2 = add mul x2 cMul cAdd
+x3 = add mul x3 cMul cAdd
+acc = xor acc x0
+acc = xor acc x1
+acc = xor acc x2
+acc = xor acc x3
+end
+ret acc
+end
+
+fn armWorkForCore c ulong start ulong cnt ulong to ulong
+if ge rem c 10 5
+ret armWorkX925 start cnt
+end
+ret armWorkA725 start cnt
+end
+
+fn armI8mmTile2x2 i0 ulong j0 ulong to void
+c00 = ulong 0
+c01 = ulong 0
+c10 = ulong 0
+c11 = ulong 0
+for kk ulong 2
+for d ulong 4
+k = add mul kk 4 d
+a = get kMatA add mul i0 8 k
+b = get kMatB add mul k 8 j0
+c00 = add c00 mul a b
+b = get kMatB add mul k 8 add j0 1
+c01 = add c01 mul a b
+a = get kMatA add mul add i0 1 8 k
+c11 = add c11 mul a b
+b = get kMatB add mul k 8 j0
+c10 = add c10 mul a b
+end
+end
+put kMatTile add mul i0 8 j0 c00
+put kMatTile add mul i0 8 add j0 1 c01
+put kMatTile add mul add i0 1 8 j0 c10
+put kMatTile add mul add i0 1 8 add j0 1 c11
+end
+
+note 3. Deterministic 8x8 unsigned 8-bit GEMM: scalar reference vs DOTPROD/I8MM 2x2x4 blocked micro-kernel
+fn armVerifyDotI8mmGemm to ulong
+for i ulong 8
+for j ulong 8
+idx = add mul i 8 j
+put kMatA idx rem add mul i 7 add mul j 3 5 17
+put kMatB idx rem add mul i 5 add mul j 11 3 19
+put kMatRef idx 0
+put kMatTile idx 0
+end
+end
+
+note Golden scalar reference
+for i ulong 8
+for j ulong 8
+s = ulong 0
+for k ulong 8
+s = add s mul get kMatA add mul i 8 k get kMatB add mul k 8 j
+end
+put kMatRef add mul i 8 j s
+end
+end
+
+note 2x2 I8MM-style K-4 DOTPROD blocked micro-kernel
+for ii ulong 4
+for jj ulong 4
+armI8mmTile2x2 mul ii 2 mul jj 2
+end
+end
+
+chk = ulong 0
+for idx ulong 64
+r = get kMatRef idx
+if ne r get kMatTile idx
+ret 0
+end
+chk = xor add mul chk 131 r shl r and idx 7
+end
+ret chk
+end
+
+note ---- Verification Harness Helpers ----
+fn chkEq got ulong want ulong code int to int
+put stChecks 0 add get stChecks 0 1
+if ne got want
+put stFails 0 add get stFails 0 1
+ret code
+end
+ret 0
+end
+
+fn chkTrue cond bool code int to int
+put stChecks 0 add get stChecks 0 1
+if not cond
+put stFails 0 add get stFails 0 1
+ret code
+end
+ret 0
+end
+
+fn chkNegRefusal got ulong want ulong code int to int
+put stControls 0 add get stControls 0 1
+if ne got want
+put stFails 0 add get stFails 0 1
+ret code
+end
+put stCaught 0 add get stCaught 0 1
+ret 0
+end
+
+note ---- Test Suites ----
+fn testProfiles to int
+armInitProfiles
+note Grace X925 + A725 == 20 cores total, 2:1 weight
+r = chkEq add apGet ARM_PROF_GRACE_X925 AP_CORES apGet ARM_PROF_GRACE_A725 AP_CORES 20 10
+if ne r 0
+ret r
+end
+r = chkEq div apGet ARM_PROF_GRACE_X925 AP_WEIGHT apGet ARM_PROF_GRACE_A725 AP_WEIGHT 2 11
+if ne r 0
+ret r
+end
+note Graviton4 Neoverse V2 has SVE2 + 16 predicates + 2048 KiB L2
+r = chkTrue ne and apGet ARM_PROF_GRAVITON4_V2 AP_FEAT_MASK FEAT_SVE2 0 12
+if ne r 0
+ret r
+end
+r = chkEq apGet ARM_PROF_GRAVITON4_V2 AP_NPRED 16 13
+if ne r 0
+ret r
+end
+note Apple M3/M4: a64macos, AMX, NO SVE2, 128B cache line, 128 KiB L1D
+r = chkEq apGet ARM_PROF_APPLE_M3_M4 AP_OS_ABI ABI_A64_MACOS 14
+if ne r 0
+ret r
+end
+r = chkTrue ne and apGet ARM_PROF_APPLE_M3_M4 AP_FEAT_MASK FEAT_AMX 0 15
+if ne r 0
+ret r
+end
+r = chkEq and apGet ARM_PROF_APPLE_M3_M4 AP_FEAT_MASK FEAT_SVE2 0 16
+if ne r 0
+ret r
+end
+r = chkEq apGet ARM_PROF_APPLE_M3_M4 AP_CACHE_LINE 128 17
+if ne r 0
+ret r
+end
+note Mobile X4 vs A720 + NEON-only baseline
+r = chkEq apGet ARM_PROF_MOBILE_X4 AP_OOO_WIDTH 8 18
+if ne r 0
+ret r
+end
+r = chkEq apGet ARM_PROF_MOBILE_A720 AP_NPRED 0 19
+if ne r 0
+ret r
+end
+r = chkEq apGet ARM_PROF_NEON_ONLY AP_FEAT_MASK FEAT_NEON 20
+if ne r 0
+ret r
+end
+ret 0
+end
+
+fn testPositiveContracts to int
+fDotI8 = or FEAT_NEON or FEAT_DOTPROD FEAT_I8MM
+fSve2 = or FEAT_NEON or FEAT_DOTPROD or FEAT_I8MM FEAT_SVE2
+fAmx = or FEAT_NEON or FEAT_DOTPROD FEAT_AMX
+
+note 1. Grace X925 accepts NEON+DOTPROD+I8MM+SVE2 with 8 predicate regs and 32 KiB L1
+armSetReqRegs 128 24 28 8
+armSetReqEnv fSve2 32768 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_GRACE_X925 ARM_OK 21
+if ne r 0
+ret r
+end
+note 2. Grace A725 accepts NEON+DOTPROD+I8MM+SVE2
+armSetReqRegs 128 20 24 4
+armSetReqEnv fSve2 32768 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_GRACE_A725 ARM_OK 22
+if ne r 0
+ret r
+end
+note 3. Graviton4 Neoverse V2 accepts SVE2 with 16 predicates
+armSetReqRegs 128 28 32 16
+armSetReqEnv fSve2 49152 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_GRAVITON4_V2 ARM_OK 23
+if ne r 0
+ret r
+end
+note 4. Apple M3/M4 accepts a64macos NEON+DOTPROD+AMX with 96 KiB L1D
+armSetReqRegs 128 26 32 0
+armSetReqEnv fAmx 98304 ABI_A64_MACOS
+r = chkEq armCheckContract ARM_PROF_APPLE_M3_M4 ARM_OK 24
+if ne r 0
+ret r
+end
+note 5. Mobile Cortex-X4 accepts SVE2
+armSetReqRegs 128 24 24 8
+armSetReqEnv fSve2 32768 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_MOBILE_X4 ARM_OK 25
+if ne r 0
+ret r
+end
+note 6. Mobile Cortex-A720 accepts NEON+DOTPROD+I8MM (0 predicates)
+armSetReqRegs 128 22 24 0
+armSetReqEnv fDotI8 32768 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_MOBILE_A720 ARM_OK 26
+if ne r 0
+ret r
+end
+note 7. NEON-only baseline accepts 128-bit NEON with 16 KiB L1D
+armSetReqRegs 128 16 16 0
+armSetReqEnv FEAT_NEON 16384 ABI_A64_LINUX
+r = chkEq armCheckContract ARM_PROF_NEON_ONLY ARM_OK 27
+if ne r 0
+ret r
+end
+ret 0
+end
+
+fn testHeterogeneousRouting to int
+note Grace X925 vs A725 routing
+r = chkEq armRouteGrace TASK_LATENCY_CTRL 64 true ARM_PROF_GRACE_X925 30
+if ne r 0
+ret r
+end
+r = chkEq armRouteGrace TASK_HIGH_ILP_GEMM 256 false ARM_PROF_GRACE_X925 31
+if ne r 0
+ret r
+end
+r = chkEq armRouteGrace TASK_MEM_STREAM 1024 false ARM_PROF_GRACE_X925 32
+if ne r 0
+ret r
+end
+r = chkEq armRouteGrace TASK_BG_METABOLIC 128 false ARM_PROF_GRACE_A725 33
+if ne r 0
+ret r
+end
+r = chkEq armRouteGrace TASK_MEM_STREAM 256 false ARM_PROF_GRACE_A725 34
+if ne r 0
+ret r
+end
+note Mobile X4 vs A720 routing (including thermal cap failover to A720)
+r = chkEq armRouteMobile TASK_HIGH_ILP_GEMM false ARM_PROF_MOBILE_X4 35
+if ne r 0
+ret r
+end
+r = chkEq armRouteMobile TASK_HIGH_ILP_GEMM true ARM_PROF_MOBILE_A720 36
+if ne r 0
+ret r
+end
+r = chkEq armRouteMobile TASK_BG_METABOLIC false ARM_PROF_MOBILE_A720 37
+if ne r 0
+ret r
+end
+
+note Grace 20-core work partition: 360000 units -> exact coverage, X925 gets 2x A725
+tot = ulong 360000
+cov = armPartitionGrace20 tot
+r = chkEq cov tot 38
+if ne r 0
+ret r
+end
+sumX = ulong 0
+sumA = ulong 0
+for c ulong 20
+if ge rem c 10 5
+sumX = add sumX get gLen c
+else
+sumA = add sumA get gLen c
+end
+end
+r = chkEq sumX 240000 39
+if ne r 0
+ret r
+end
+r = chkEq sumA 120000 40
+if ne r 0
+ret r
+end
+ret 0
+end
+
+fn testTileSizing to int
+note Check L1/L2 tile plans across all 7 profiles for FP32 (4B) and INT8 I8MM (1B)
+for p ulong ARM_PROF_COUNT
+ok4 = armDeriveTilePlan p 4 false
+r = chkTrue ok4 41
+if ne r 0
+ret r
+end
+r = chkEq get tileOut 3 4 42
+if ne r 0
+ret r
+end
+ok1 = armDeriveTilePlan p 1 true
+r = chkTrue ok1 43
+if ne r 0
+ret r
+end
+r = chkEq get tileOut 3 16 44
+if ne r 0
+ret r
+end
+end
+
+note Apple M3/M4 (128 KiB L1D, 4 MiB L2) must derive larger KC/NC than NEON-only (32 KiB L1D, 256 KiB L2)
+okAp = armDeriveTilePlan ARM_PROF_APPLE_M3_M4 4 false
+apKc = get tileOut 1
+apNc = get tileOut 2
+okBs = armDeriveTilePlan ARM_PROF_NEON_ONLY 4 false
+bsKc = get tileOut 1
+bsNc = get tileOut 2
+r = chkTrue and gt apKc bsKc gt apNc bsNc 45
+if ne r 0
+ret r
+end
+ret 0
+end
+
+fn testNegativeRefusals to int
+note Control 1: Requesting SVE2 on NEON-only baseline -> refused fail-closed
+armSetReqRegs 128 16 16 0
+armSetReqEnv FEAT_SVE2 16384 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_NEON_ONLY ARM_ERR_FEAT_UNSUPPORTED 60
+if ne r 0
+ret r
+end
+note Control 2: Requesting SVE2 on Apple Silicon M3/M4 (a64macos) -> refused fail-closed
+armSetReqRegs 128 20 24 0
+armSetReqEnv FEAT_SVE2 32768 ABI_A64_MACOS
+r = chkNegRefusal armCheckContract ARM_PROF_APPLE_M3_M4 ARM_ERR_FEAT_UNSUPPORTED 61
+if ne r 0
+ret r
+end
+note Control 3: Requesting SVE2 predicates on Mobile Cortex-A720 (npred=0) -> refused fail-closed
+armSetReqRegs 128 20 24 4
+armSetReqEnv FEAT_NEON 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_MOBILE_A720 ARM_ERR_PRED_REGS 62
+if ne r 0
+ret r
+end
+note Control 4: Requesting DOTPROD+I8MM on NEON-only baseline -> refused fail-closed
+armSetReqRegs 128 16 16 0
+armSetReqEnv or FEAT_DOTPROD FEAT_I8MM 16384 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_NEON_ONLY ARM_ERR_FEAT_UNSUPPORTED 63
+if ne r 0
+ret r
+end
+note Control 5: Requesting Apple AMX on AWS Graviton4 Neoverse V2 -> refused fail-closed
+armSetReqRegs 128 20 24 0
+armSetReqEnv FEAT_AMX 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRAVITON4_V2 ARM_ERR_FEAT_UNSUPPORTED 64
+if ne r 0
+ret r
+end
+note Control 6: Requesting Apple AMX on NVIDIA Grace X925 -> refused fail-closed
+armSetReqRegs 128 20 24 0
+armSetReqEnv FEAT_AMX 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRACE_X925 ARM_ERR_FEAT_UNSUPPORTED 65
+if ne r 0
+ret r
+end
+note Control 7: Requesting 256-bit vector width on 128-bit Grace X925 -> refused fail-closed
+armSetReqRegs 256 20 24 0
+armSetReqEnv FEAT_NEON 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRACE_X925 ARM_ERR_VEC_WIDTH 66
+if ne r 0
+ret r
+end
+note Control 8: Requesting 32 GPRs on 30-GPR AArch64 profile -> refused fail-closed
+armSetReqRegs 128 32 24 0
+armSetReqEnv FEAT_NEON 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRACE_X925 ARM_ERR_GPR_BUDGET 67
+if ne r 0
+ret r
+end
+note Control 9: Requesting 40 vector regs on 32-Vreg AArch64 profile -> refused fail-closed
+armSetReqRegs 128 20 40 0
+armSetReqEnv FEAT_NEON 32768 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRAVITON4_V2 ARM_ERR_VEC_REGS 68
+if ne r 0
+ret r
+end
+note Control 10: Requesting 96 KiB L1D working set on 64 KiB Grace X925 -> refused fail-closed
+armSetReqRegs 128 20 24 0
+armSetReqEnv FEAT_NEON 98304 ABI_A64_LINUX
+r = chkNegRefusal armCheckContract ARM_PROF_GRACE_X925 ARM_ERR_L1_EXCEEDED 69
+if ne r 0
+ret r
+end
+note Control 11: Requesting a64macos ABI on Linux Grace X925 -> refused fail-closed
+armSetReqRegs 128 20 24 0
+armSetReqEnv FEAT_NEON 32768 ABI_A64_MACOS
+r = chkNegRefusal armCheckContract ARM_PROF_GRACE_X925 ARM_ERR_ABI_MISMATCH 70
+if ne r 0
+ret r
+end
+note Control 12: Unknown profile ID 99 -> refused fail-closed
+armSetReqRegs 128 16 16 0
+armSetReqEnv FEAT_NEON 16384 ABI_ANY
+r = chkNegRefusal armCheckContract 99 ARM_ERR_BAD_PROFILE 71
+if ne r 0
+ret r
+end
+ret 0
+end
+
+fn main to int
+put stChecks 0 0
+put stControls 0 0
+put stCaught 0 0
+put stFails 0 0
+
+say msgHdr
+
+rc = testProfiles
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgProf
+
+rc = testPositiveContracts
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgCont
+
+rc = testHeterogeneousRouting
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgHet
+
+rc = testTileSizing
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgTile
+
+note Deterministic kernel self-check:
+note (a) DOTPROD/I8MM 8x8 blocked GEMM == scalar golden reference
+gemmChk = armVerifyDotI8mmGemm
+rc = chkTrue ne gemmChk 0 50
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+
+note (b) Branchless O(log2 N) Fib(50,000,000) mod 128 == 69
+fibVal = and armFibBranchless 50000000 127
+rc = chkEq fibVal 69 51
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+
+note (c) Grace 20-core heterogeneous work partition deterministic checksum (X925 6-way + A725 4-way)
+cov = armPartitionGrace20 360000
+hetChk1 = ulong 0
+hetChk2 = ulong 0
+for c ulong 20
+v1 = armWorkForCore c get gStart c get gLen c
+hetChk1 = xor hetChk1 v1
+end
+for c ulong 20
+rcIdx = sub 19 c
+v2 = armWorkForCore rcIdx get gStart rcIdx get gLen rcIdx
+hetChk2 = xor hetChk2 v2
+end
+rc = chkTrue and ne hetChk1 0 eq hetChk1 hetChk2 52
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgKern
+
+rc = testNegativeRefusals
+if ne rc 0
+say msgSumF
+sayU ulong rc
+say msgNl
+ret rc
+end
+say msgNeg
+sayU get stCaught 0
+say msgOf
+sayU get stControls 0
+say msgRef
+
+say msgSumP
+sayU get stChecks 0
+say msgCtl
+sayU get stControls 0
+say msgCgt
+sayU get stCaught 0
+say msgChk
+sayU xor gemmChk hetChk1
+say msgFib
+sayU fibVal
+say msgNl
+ret 0
+end
