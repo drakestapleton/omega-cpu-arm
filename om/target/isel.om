@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/ng/target/isel.om: Shared cost-guided declarative ISA pattern selector + real machine-code emitters
 note for AArch64, register-allocated x86-64, RV64GC, and SM121 (with compile-time SMEM/hazard verification).
 

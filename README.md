@@ -57,4 +57,4 @@ sh macos/gate-macos.sh /path/to/omc-macos
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+[MIT License](LICENSE).

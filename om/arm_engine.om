@@ -1,5 +1,5 @@
 om2
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/arm_engine.om: Pure seeded OM-2 ARM64 CPU Optimizer Engine
 note Silicon profiles: NVIDIA Grace 20-core (10x Cortex-X925 + 10x Cortex-A725),
 note AWS Graviton4 (Neoverse V2, SVE2), Apple Silicon M3/M4 (a64macos, AMX/NEON),

@@ -1,5 +1,5 @@
 om2
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/ng/target/spark_20core.om: Full-Silicon 20-Core Heterogeneous DGX Spark Engine
 note (10x Cortex-X925 @ 3.900 GHz + 10x Cortex-A725 @ 2.808 GHz) + Branchless Fast-Doubling O(log N) Fib (<45 ns)!
 note Features:

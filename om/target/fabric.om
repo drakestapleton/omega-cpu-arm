@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/ng/target/fabric.om: Step 3 -- Live Realization Cache <-> QDI_WTBL Dispatch Fabric
 note + Heterogeneous apu-gb10 Scheduler (X925 / A725 / SM121 / Spark Ring) + Arboris Metabolic Re-Specialization.
 

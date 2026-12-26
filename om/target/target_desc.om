@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/ng/target/target_desc.om: Unified 24-field TargetDesc registry (CPU + GPU + NPU + APU + Spark Ring),
 note compile-time physical contract checker, target-parameterized tile planner, and proof-gated Realization Cache.
 

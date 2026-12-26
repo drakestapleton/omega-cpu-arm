@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/ng/target/regalloc.om: Shared target-parameterized live-range register allocator + whole-program IPRA.
 note Parameterized purely by TargetDesc (ngpr, two_addr, caller_save_mask) -- works across A64, x86-64, RV64, Thumb-2, SM121.
 

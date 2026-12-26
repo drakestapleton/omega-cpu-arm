@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # gate.sh: Fail-closed verification gate for drakestapleton/omega-cpu-arm.
 # Auto-detects x86_64 vs aarch64 host architecture; never misreports emulation as native silicon.
 # Usage: sh gate.sh [PATH_TO_OMC]
